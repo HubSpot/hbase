@@ -84,6 +84,55 @@ public class TestSerialReplication extends SerialReplicationTestBase {
   }
 
   @Test
+  public void testRegionMoveAwayAndBackWhileReplicating() throws Exception {
+    TableName tableName = createTable();
+    UTIL.getAdmin().enableReplicationPeer(PEER_ID);
+    RegionInfo region = UTIL.getAdmin().getRegions(tableName).get(0);
+    HRegionServer rsA = UTIL.getRSForFirstRegionInTable(tableName);
+    ReplicationQueueStorage queueStorage =
+      UTIL.getMiniHBaseCluster().getMaster().getReplicationPeerManager().getQueueStorage();
+
+    putAndWaitUntilReplicated(tableName, 0, 100);
+    waitUntilLastPushedSeqIdIsLastReplicated(queueStorage, region);
+    moveRegion(region, UTIL.getOtherRegionServer(rsA));
+    putAndWaitUntilReplicated(tableName, 100, 200);
+    waitUntilLastPushedSeqIdIsLastReplicated(queueStorage, region);
+    // Back on A, whose source last saw the znode before B advanced it.
+    moveRegion(region, rsA);
+    putAndWaitUntilReplicated(tableName, 200, 300);
+
+    checkOrder(300);
+    waitUntilLastPushedSeqIdIsLastReplicated(queueStorage, region);
+  }
+
+  private void putAndWaitUntilReplicated(TableName tableName, int from, int to) throws Exception {
+    try (Table table = UTIL.getConnection().getTable(tableName)) {
+      for (int i = from; i < to; i++) {
+        table.put(new Put(Bytes.toBytes(i)).addColumn(CF, CQ, Bytes.toBytes(i)));
+      }
+    }
+    waitUntilReplicationDone(to);
+  }
+
+  private void waitUntilLastPushedSeqIdIsLastReplicated(ReplicationQueueStorage queueStorage,
+    RegionInfo region) throws Exception {
+    long lastReplicated = lastReplicatedSeqId();
+    UTIL.waitFor(30000,
+      () -> queueStorage.getLastSequenceId(region.getEncodedName(), PEER_ID) == lastReplicated);
+  }
+
+  private long lastReplicatedSeqId() throws IOException {
+    try (WALStreamReader reader =
+      NoEOFWALStreamReader.create(UTIL.getTestFileSystem(), logPath, UTIL.getConfiguration())) {
+      long seqId = HConstants.NO_SEQNUM;
+      for (Entry entry; (entry = reader.next()) != null;) {
+        seqId = entry.getKey().getSequenceId();
+      }
+      return seqId;
+    }
+  }
+
+  @Test
   public void testRegionSplit() throws Exception {
     TableName tableName = createTable();
     try (Table table = UTIL.getConnection().getTable(tableName)) {

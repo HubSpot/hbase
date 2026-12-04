@@ -47,6 +47,8 @@ import org.apache.zookeeper.KeeperException.BadVersionException;
 import org.apache.zookeeper.KeeperException.NoNodeException;
 import org.apache.zookeeper.KeeperException.NodeExistsException;
 import org.apache.zookeeper.KeeperException.NotEmptyException;
+import org.apache.zookeeper.Op;
+import org.apache.zookeeper.OpResult;
 import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -93,6 +95,14 @@ class ZKReplicationQueueStorage extends ZKReplicationStorageBase
   public static final String ZOOKEEPER_ZNODE_REPLICATION_REGIONS_DEFAULT = "regions";
 
   /**
+   * Whether serial replication reads all regions' last pushed sequence ids in one ZooKeeper
+   * multi-read, instead of one getData per region. Needs ZooKeeper servers of 3.6.0 or later.
+   */
+  public static final String SERIAL_REPLICATION_ZK_MULTI_READ_KEY =
+    "hbase.replication.serial.zk.multiread.enabled";
+  public static final boolean SERIAL_REPLICATION_ZK_MULTI_READ_DEFAULT = true;
+
+  /**
    * The name of the znode that contains all replication queues
    */
   private final String queuesZNode;
@@ -101,6 +111,8 @@ class ZKReplicationQueueStorage extends ZKReplicationStorageBase
    * The name of the znode that contains queues of hfile references to be replicated
    */
   private final String hfileRefsZNode;
+
+  private final boolean multiReadLastSeqIds;
 
   final String regionsZNode;
 
@@ -114,6 +126,8 @@ class ZKReplicationQueueStorage extends ZKReplicationStorageBase
     this.hfileRefsZNode = ZNodePaths.joinZNode(replicationZNode, hfileRefsZNodeName);
     this.regionsZNode = ZNodePaths.joinZNode(replicationZNode, conf
       .get(ZOOKEEPER_ZNODE_REPLICATION_REGIONS_KEY, ZOOKEEPER_ZNODE_REPLICATION_REGIONS_DEFAULT));
+    this.multiReadLastSeqIds = conf.getBoolean(SERIAL_REPLICATION_ZK_MULTI_READ_KEY,
+      SERIAL_REPLICATION_ZK_MULTI_READ_DEFAULT);
   }
 
   @Override
@@ -205,11 +219,19 @@ class ZKReplicationQueueStorage extends ZKReplicationStorageBase
 
   private void addLastSeqIdsToOps(String queueId, Map<String, Long> lastSeqIds,
     List<ZKUtilOp> listOfOps) throws KeeperException, ReplicationException {
+    if (lastSeqIds.isEmpty()) {
+      return;
+    }
     String peerId = new ReplicationQueueInfo(queueId).getPeerId();
-    for (Entry<String, Long> lastSeqEntry : lastSeqIds.entrySet()) {
-      String path = getSerialReplicationRegionPeerNode(lastSeqEntry.getKey(), peerId);
-      Pair<Long, Integer> p = getLastSequenceIdWithVersion(lastSeqEntry.getKey(), peerId);
-      byte[] data = ZKUtil.positionToByteArray(lastSeqEntry.getValue());
+    List<String> encodedRegionNames = new ArrayList<>(lastSeqIds.keySet());
+    List<Pair<Long, Integer>> lastPushed =
+      getLastSequenceIdsWithVersion(encodedRegionNames, peerId);
+    for (int i = 0; i < encodedRegionNames.size(); i++) {
+      String encodedRegionName = encodedRegionNames.get(i);
+      long lastSeqId = lastSeqIds.get(encodedRegionName);
+      String path = getSerialReplicationRegionPeerNode(encodedRegionName, peerId);
+      Pair<Long, Integer> p = lastPushed.get(i);
+      byte[] data = ZKUtil.positionToByteArray(lastSeqId);
       if (p.getSecond() < 0) { // ZNode does not exist.
         ZKUtil.createWithParents(zookeeper,
           path.substring(0, path.lastIndexOf(ZNodePaths.ZNODE_PATH_SEPARATOR)));
@@ -219,7 +241,7 @@ class ZKReplicationQueueStorage extends ZKReplicationStorageBase
       // Perform CAS in a specific version v0 (HBASE-20138)
       int v0 = p.getSecond();
       long lastPushedSeqId = p.getFirst();
-      if (lastSeqEntry.getValue() <= lastPushedSeqId) {
+      if (lastSeqId <= lastPushedSeqId) {
         continue;
       }
       listOfOps.add(ZKUtilOp.setData(path, data, v0));
@@ -270,6 +292,56 @@ class ZKReplicationQueueStorage extends ZKReplicationStorageBase
       // ZNode does not exist, so just return version -1 to indicate that no node exist.
       return Pair.newPair(HConstants.NO_SEQNUM, -1);
     }
+    return toLastSequenceIdWithVersion(encodedRegionName, peerId, data, stat);
+  }
+
+  /**
+   * Same as {@link #getLastSequenceIdWithVersion(String, String)} for each region, in the same
+   * order. Read in one ZooKeeper round trip unless {@link #SERIAL_REPLICATION_ZK_MULTI_READ_KEY} is
+   * off.
+   */
+  protected List<Pair<Long, Integer>> getLastSequenceIdsWithVersion(List<String> encodedRegionNames,
+    String peerId) throws KeeperException {
+    if (!multiReadLastSeqIds) {
+      List<Pair<Long, Integer>> lastPushed = new ArrayList<>(encodedRegionNames.size());
+      for (String encodedRegionName : encodedRegionNames) {
+        lastPushed.add(getLastSequenceIdWithVersion(encodedRegionName, peerId));
+      }
+      return lastPushed;
+    }
+    List<Op> ops = new ArrayList<>(encodedRegionNames.size());
+    for (String encodedRegionName : encodedRegionNames) {
+      ops.add(Op.getData(getSerialReplicationRegionPeerNode(encodedRegionName, peerId)));
+    }
+    List<OpResult> opResults;
+    try {
+      opResults = zookeeper.getRecoverableZooKeeper().multiRead(ops);
+    } catch (InterruptedException e) {
+      zookeeper.interruptedExceptionNoThrow(e, true);
+      throw (KeeperException) new KeeperException.SystemErrorException().initCause(e);
+    }
+    List<Pair<Long, Integer>> lastPushed = new ArrayList<>(opResults.size());
+    for (int i = 0; i < opResults.size(); i++) {
+      OpResult opResult = opResults.get(i);
+      String encodedRegionName = encodedRegionNames.get(i);
+      if (opResult instanceof OpResult.GetDataResult) {
+        OpResult.GetDataResult getDataResult = (OpResult.GetDataResult) opResult;
+        lastPushed.add(toLastSequenceIdWithVersion(encodedRegionName, peerId,
+          getDataResult.getData(), getDataResult.getStat()));
+        continue;
+      }
+      KeeperException.Code code =
+        KeeperException.Code.get(((OpResult.ErrorResult) opResult).getErr());
+      if (code != KeeperException.Code.NONODE) {
+        throw KeeperException.create(code, ops.get(i).getPath());
+      }
+      lastPushed.add(Pair.newPair(HConstants.NO_SEQNUM, -1));
+    }
+    return lastPushed;
+  }
+
+  private static Pair<Long, Integer> toLastSequenceIdWithVersion(String encodedRegionName,
+    String peerId, byte[] data, Stat stat) {
     try {
       return Pair.newPair(ZKUtil.parseWALPositionFrom(data), stat.getVersion());
     } catch (DeserializationException de) {
