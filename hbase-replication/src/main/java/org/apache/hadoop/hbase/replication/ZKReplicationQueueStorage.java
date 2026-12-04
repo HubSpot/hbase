@@ -94,10 +94,7 @@ class ZKReplicationQueueStorage extends ZKReplicationStorageBase
     "zookeeper.znode.replication.regions";
   public static final String ZOOKEEPER_ZNODE_REPLICATION_REGIONS_DEFAULT = "regions";
 
-  /**
-   * Whether serial replication reads all regions' last pushed sequence ids in one ZooKeeper
-   * multi-read, instead of one getData per region. Needs ZooKeeper servers of 3.6.0 or later.
-   */
+  /** Off reads each region's last pushed sequence id separately. On needs ZooKeeper 3.6.0+. */
   public static final String SERIAL_REPLICATION_ZK_MULTI_READ_KEY =
     "hbase.replication.serial.zk.multiread.enabled";
   public static final boolean SERIAL_REPLICATION_ZK_MULTI_READ_DEFAULT = true;
@@ -219,9 +216,6 @@ class ZKReplicationQueueStorage extends ZKReplicationStorageBase
 
   private void addLastSeqIdsToOps(String queueId, Map<String, Long> lastSeqIds,
     List<ZKUtilOp> listOfOps) throws KeeperException, ReplicationException {
-    if (lastSeqIds.isEmpty()) {
-      return;
-    }
     String peerId = new ReplicationQueueInfo(queueId).getPeerId();
     List<String> encodedRegionNames = new ArrayList<>(lastSeqIds.keySet());
     List<Pair<Long, Integer>> lastPushed =
@@ -295,11 +289,6 @@ class ZKReplicationQueueStorage extends ZKReplicationStorageBase
     return toLastSequenceIdWithVersion(encodedRegionName, peerId, data, stat);
   }
 
-  /**
-   * Same as {@link #getLastSequenceIdWithVersion(String, String)} for each region, in the same
-   * order. Read in one ZooKeeper round trip unless {@link #SERIAL_REPLICATION_ZK_MULTI_READ_KEY} is
-   * off.
-   */
   protected List<Pair<Long, Integer>> getLastSequenceIdsWithVersion(List<String> encodedRegionNames,
     String peerId) throws KeeperException {
     if (!multiReadLastSeqIds) {
@@ -317,8 +306,8 @@ class ZKReplicationQueueStorage extends ZKReplicationStorageBase
     try {
       opResults = zookeeper.getRecoverableZooKeeper().multiRead(ops);
     } catch (InterruptedException e) {
-      zookeeper.interruptedExceptionNoThrow(e, true);
-      throw (KeeperException) new KeeperException.SystemErrorException().initCause(e);
+      zookeeper.interruptedException(e);
+      return null;
     }
     List<Pair<Long, Integer>> lastPushed = new ArrayList<>(opResults.size());
     for (int i = 0; i < opResults.size(); i++) {
