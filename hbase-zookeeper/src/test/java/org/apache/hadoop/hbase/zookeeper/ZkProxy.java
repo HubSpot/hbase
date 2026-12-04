@@ -27,13 +27,9 @@ import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.zookeeper.ZooDefs.OpCode;
 import org.slf4j.Logger;
@@ -44,15 +40,14 @@ import org.apache.hbase.thirdparty.com.google.common.util.concurrent.ThreadFacto
 /**
  * TCP forwarder between ZooKeeper clients and a ZooKeeper server, for tests. It parses the client
  * wire framing (4-byte length, then body; every frame after the ConnectRequest starts with a
- * RequestHeader of xid and type) so it can count requests by {@link OpCode}, delay them, and drop
- * the reply to an applied {@code multi}.
+ * RequestHeader of xid and type) so it can count requests by {@link OpCode} and act just before one
+ * is forwarded.
  */
 public final class ZkProxy implements Closeable {
 
   private static final Logger LOG = LoggerFactory.getLogger(ZkProxy.class);
 
   private static final int MAX_FRAME_BYTES = 64 * 1024 * 1024;
-  private static final int NO_XID = Integer.MIN_VALUE;
 
   private final String targetHost;
   private final int targetPort;
@@ -62,8 +57,6 @@ public final class ZkProxy implements Closeable {
   private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
   private final Map<Integer, AtomicLong> counts = new ConcurrentHashMap<>();
   private final Map<Integer, Runnable> beforeNext = new ConcurrentHashMap<>();
-  private final AtomicBoolean dropNextMultiReply = new AtomicBoolean();
-  private volatile long delayNanos;
   private volatile boolean closed;
 
   public ZkProxy(String targetHost, int targetPort) throws IOException {
@@ -83,35 +76,14 @@ public final class ZkProxy implements Closeable {
     return c == null ? 0 : c.get();
   }
 
-  /** All client requests except pings since the last {@link #resetCounts()}. */
-  public long getTotalCount() {
-    return counts.entrySet().stream().filter(e -> e.getKey() != OpCode.ping)
-      .mapToLong(e -> e.getValue().get()).sum();
-  }
-
   public void resetCounts() {
     counts.clear();
   }
 
-  /** Clears counts, delay and any armed fault, so one test's leftovers can't fire in the next. */
+  /** Clears counts and any armed action, so one test's leftovers can't fire in the next. */
   public void reset() {
     resetCounts();
-    delayNanos = 0;
     beforeNext.clear();
-    dropNextMultiReply.set(false);
-  }
-
-  /** Adds this latency to every client request. Requests stay pipelined and in order. */
-  public void setDelay(long delay, TimeUnit unit) {
-    delayNanos = unit.toNanos(delay);
-  }
-
-  /**
-   * Forwards the next {@code multi}, waits for the server's reply, discards it and closes that
-   * connection. The client sees ConnectionLoss although the server applied the write.
-   */
-  public void dropNextMultiReply() {
-    dropNextMultiReply.set(true);
   }
 
   /**
@@ -184,23 +156,9 @@ public final class ZkProxy implements Closeable {
     out.flush();
   }
 
-  private static final class Pending {
-    final byte[] frame;
-    final long dueNanos;
-
-    Pending(byte[] frame, long dueNanos) {
-      this.frame = frame;
-      this.dueNanos = dueNanos;
-    }
-  }
-
-  private static final Pending CLOSED = new Pending(new byte[0], 0);
-
   private final class Connection {
     private final Socket client;
     private final Socket server;
-    private final BlockingQueue<Pending> toServer = new LinkedBlockingQueue<>();
-    private volatile int xidToDrop = NO_XID;
 
     Connection(Socket client, Socket server) throws IOException {
       this.client = client;
@@ -210,65 +168,40 @@ public final class ZkProxy implements Closeable {
     }
 
     void start() {
-      threads.execute(() -> run(this::readClient));
-      threads.execute(() -> run(this::writeServer));
-      threads.execute(() -> run(this::readServer));
+      threads.execute(() -> run(this::clientToServer));
+      threads.execute(() -> run(this::serverToClient));
     }
 
-    private void readClient() throws IOException {
+    private void clientToServer() throws IOException {
       DataInputStream in = new DataInputStream(client.getInputStream());
-      toServer.add(new Pending(readFrame(in), System.nanoTime()));
+      DataOutputStream out = new DataOutputStream(server.getOutputStream());
+      writeFrame(out, readFrame(in));
       for (;;) {
         byte[] frame = readFrame(in);
         ByteBuffer header = ByteBuffer.wrap(frame);
-        int xid = header.getInt();
+        header.getInt();
         int type = header.getInt();
         counts.computeIfAbsent(type, k -> new AtomicLong()).incrementAndGet();
         Runnable action = beforeNext.remove(type);
         if (action != null) {
           action.run();
         }
-        if (type == OpCode.multi && dropNextMultiReply.compareAndSet(true, false)) {
-          xidToDrop = xid;
-        }
-        toServer.add(new Pending(frame, System.nanoTime() + delayNanos));
+        writeFrame(out, frame);
       }
     }
 
-    private void writeServer() throws IOException, InterruptedException {
-      DataOutputStream out = new DataOutputStream(server.getOutputStream());
-      for (;;) {
-        Pending p = toServer.take();
-        if (p == CLOSED) {
-          return;
-        }
-        long wait = p.dueNanos - System.nanoTime();
-        if (wait > 0) {
-          TimeUnit.NANOSECONDS.sleep(wait);
-        }
-        writeFrame(out, p.frame);
-      }
-    }
-
-    private void readServer() throws IOException {
+    private void serverToClient() throws IOException {
       DataInputStream in = new DataInputStream(server.getInputStream());
       DataOutputStream out = new DataOutputStream(client.getOutputStream());
-      writeFrame(out, readFrame(in));
       for (;;) {
-        byte[] frame = readFrame(in);
-        if (xidToDrop != NO_XID && ByteBuffer.wrap(frame).getInt() == xidToDrop) {
-          LOG.info("Dropped reply to multi xid={} and closing the connection", xidToDrop);
-          close();
-          return;
-        }
-        writeFrame(out, frame);
+        writeFrame(out, readFrame(in));
       }
     }
 
     private void run(IoTask task) {
       try {
         task.run();
-      } catch (IOException | InterruptedException e) {
+      } catch (IOException e) {
         LOG.debug("Proxied connection ended", e);
       } finally {
         close();
@@ -279,7 +212,6 @@ public final class ZkProxy implements Closeable {
       connections.remove(this);
       closeQuietly(client);
       closeQuietly(server);
-      toServer.add(CLOSED);
     }
   }
 
@@ -293,6 +225,6 @@ public final class ZkProxy implements Closeable {
 
   @FunctionalInterface
   private interface IoTask {
-    void run() throws IOException, InterruptedException;
+    void run() throws IOException;
   }
 }

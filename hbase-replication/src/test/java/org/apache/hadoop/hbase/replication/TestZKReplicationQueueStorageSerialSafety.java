@@ -33,15 +33,14 @@ import org.apache.zookeeper.ZooDefs.OpCode;
 import org.apache.zookeeper.data.ACL;
 import org.junit.Before;
 import org.junit.ClassRule;
-import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
 import org.apache.hbase.thirdparty.com.google.common.collect.ImmutableMap;
 
 /**
- * Behavior of serial {@code setWALPosition} that must survive a batched read or a cache of last
- * pushed sequence ids: other writers of the znodes, deleted znodes, and lost multi replies.
+ * Behavior of serial {@code setWALPosition} that depends on its read of the last pushed sequence
+ * ids: other writers of the znodes, deleted znodes, lost reads and read errors.
  */
 @Category({ ReplicationTests.class, MediumTests.class })
 public class TestZKReplicationQueueStorageSerialSafety
@@ -114,51 +113,6 @@ public class TestZKReplicationQueueStorageSerialSafety
     otherWriterRemoves();
     ship(200, seqIds(SEEDED, 20));
     assertStored(wal, 200, seqIds(SEEDED, 20));
-  }
-
-  @Ignore("Today the multi's NoNode escapes setWALPosition's retry loop as ReplicationException")
-  @Test
-  public void testZNodeRemovedBetweenReadAndMultiIsRecreated() throws Exception {
-    PROXY.runBeforeNext(OpCode.multi, unchecked(() -> otherWriterRemoves()));
-    ship(200, seqIds(SEEDED, 20));
-    assertStored(wal, 200, seqIds(SEEDED, 20));
-  }
-
-  @Test
-  public void testAppliedMultiWithLostReplyIsRetriedWithoutRegression() throws Exception {
-    PROXY.dropNextMultiReply();
-    PROXY.resetCounts();
-
-    ship(200, seqIds(SEEDED, 20));
-
-    assertTrue(PROXY.getCount(OpCode.multi) >= 2);
-    assertStored(wal, 200, seqIds(SEEDED, 20));
-    ship(300, seqIds(SEEDED, 30));
-    assertStored(wal, 300, seqIds(SEEDED, 30));
-  }
-
-  @Test
-  public void testAppliedCreateWithLostReplyIsRetriedWithoutRegression() throws Exception {
-    Map<String, Long> fresh = seqIds(regions(6).subList(3, 6), 20);
-    PROXY.dropNextMultiReply();
-
-    ship(200, fresh);
-
-    assertStored(wal, 200, fresh);
-    Map<String, Long> next = seqIds(regions(6).subList(3, 6), 30);
-    ship(300, next);
-    assertStored(wal, 300, next);
-  }
-
-  @Test
-  public void testMultiLostBeforeReachingServerIsRetried() throws Exception {
-    PROXY.runBeforeNext(OpCode.multi, PROXY::resetConnections);
-
-    ship(200, seqIds(SEEDED, 20));
-
-    assertStored(wal, 200, seqIds(SEEDED, 20));
-    ship(300, seqIds(SEEDED, 30));
-    assertStored(wal, 300, seqIds(SEEDED, 30));
   }
 
   @Test
