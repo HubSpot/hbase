@@ -126,6 +126,8 @@ public class SerialReplicationTestBase {
     UTIL.getConfiguration().setInt("replication.source.nb.capacity", 10);
     UTIL.getConfiguration().setLong("replication.sleep.before.failover", 1000);
     UTIL.getConfiguration().setLong("hbase.serial.replication.waiting.ms", 100);
+    UTIL.getConfiguration()
+      .setBoolean(ZKReplicationQueueStorage.SERIAL_REPLICATION_ZK_MULTI_READ_KEY, true);
     UTIL.startMiniCluster(3);
     // disable balancer
     UTIL.getAdmin().balancerSwitch(false, true);

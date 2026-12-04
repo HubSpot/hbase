@@ -97,7 +97,7 @@ class ZKReplicationQueueStorage extends ZKReplicationStorageBase
   /** Off reads each region's last pushed sequence id separately. On needs ZooKeeper 3.6.0+. */
   public static final String SERIAL_REPLICATION_ZK_MULTI_READ_KEY =
     "hbase.replication.serial.zk.multiread.enabled";
-  public static final boolean SERIAL_REPLICATION_ZK_MULTI_READ_DEFAULT = true;
+  public static final boolean SERIAL_REPLICATION_ZK_MULTI_READ_DEFAULT = false;
 
   /**
    * The name of the znode that contains all replication queues
