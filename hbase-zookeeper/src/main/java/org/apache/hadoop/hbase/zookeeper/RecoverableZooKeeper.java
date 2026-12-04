@@ -724,8 +724,8 @@ public class RecoverableZooKeeper {
         CreateRequest create = (CreateRequest) op.toRequestRecord();
         preparedOps.add(Op.create(create.getPath(), ZKMetadata.appendMetaData(id, create.getData()),
           create.getAcl(), create.getFlags()));
-      } else if (op.getType() == ZooDefs.OpCode.delete || op.getKind() == Op.OpKind.READ) {
-        // no need to appendMetaData for delete or reads
+      } else if (op.getType() == ZooDefs.OpCode.delete) {
+        // no need to appendMetaData for delete
         preparedOps.add(op);
       } else if (op.getType() == ZooDefs.OpCode.setData) {
         SetDataRequest setData = (SetDataRequest) op.toRequestRecord();
@@ -743,31 +743,78 @@ public class RecoverableZooKeeper {
    * A failed read comes back as an {@link OpResult.ErrorResult}. Needs ZooKeeper 3.6.0 or later.
    */
   public List<OpResult> multiRead(Iterable<Op> ops) throws KeeperException, InterruptedException {
+    List<OpResult> opResults = new ArrayList<>();
+    for (List<Op> chunk : partitionReads(ops)) {
+      opResults.addAll(multiReadChunk(chunk));
+    }
+    return opResults;
+  }
+
+  private List<List<Op>> partitionReads(Iterable<Op> ops) {
     List<List<Op>> chunks = new ArrayList<>();
-    int chunkSize = maxMultiSize;
+    List<Op> chunk = new ArrayList<>();
+    int chunkSize = 0;
     for (Op op : ops) {
       if (op.getKind() != Op.OpKind.READ) {
         throw new IllegalArgumentException("multiRead only takes read operations, got " + op);
       }
       int opSize = Bytes.toBytes(op.getPath()).length + ESTIMATED_READ_RESULT_BYTES;
-      if (chunkSize + opSize > maxMultiSize) {
-        chunks.add(new ArrayList<>());
+      if (!chunk.isEmpty() && chunkSize + opSize > maxMultiSize) {
+        chunks.add(chunk);
+        chunk = new ArrayList<>();
         chunkSize = 0;
       }
-      chunks.get(chunks.size() - 1).add(op);
+      chunk.add(op);
       chunkSize += opSize;
     }
-    List<OpResult> opResults = new ArrayList<>();
-    for (List<Op> chunk : chunks) {
-      for (OpResult r : multi(chunk)) {
-        if (r instanceof OpResult.GetDataResult) {
-          OpResult.GetDataResult d = (OpResult.GetDataResult) r;
-          r = new OpResult.GetDataResult(ZKMetadata.removeMetaData(d.getData()), d.getStat());
+    if (!chunk.isEmpty()) {
+      chunks.add(chunk);
+    }
+    return chunks;
+  }
+
+  private List<OpResult> multiReadChunk(List<Op> ops) throws KeeperException, InterruptedException {
+    final Span span = TraceUtil.createSpan("RecoverableZookeeper.multiRead");
+    try (Scope ignored = span.makeCurrent()) {
+      RetryCounter retryCounter = retryCounterFactory.create();
+      while (true) {
+        try {
+          List<OpResult> opResults = removeMetaData(checkZk().multi(ops));
+          span.setStatus(StatusCode.OK);
+          return opResults;
+        } catch (KeeperException e) {
+          switch (e.code()) {
+            case CONNECTIONLOSS:
+            case OPERATIONTIMEOUT:
+            case REQUESTTIMEOUT:
+              TraceUtil.setError(span, e);
+              retryOrThrow(retryCounter, e, "multiRead");
+              break;
+
+            default:
+              TraceUtil.setError(span, e);
+              throw e;
+          }
         }
-        opResults.add(r);
+        retryCounter.sleepUntilNextRetry();
+      }
+    } finally {
+      span.end();
+    }
+  }
+
+  private static List<OpResult> removeMetaData(List<OpResult> opResults) {
+    List<OpResult> stripped = new ArrayList<>(opResults.size());
+    for (OpResult opResult : opResults) {
+      if (opResult instanceof OpResult.GetDataResult) {
+        OpResult.GetDataResult getDataResult = (OpResult.GetDataResult) opResult;
+        stripped.add(new OpResult.GetDataResult(ZKMetadata.removeMetaData(getDataResult.getData()),
+          getDataResult.getStat()));
+      } else {
+        stripped.add(opResult);
       }
     }
-    return opResults;
+    return stripped;
   }
 
   /**
