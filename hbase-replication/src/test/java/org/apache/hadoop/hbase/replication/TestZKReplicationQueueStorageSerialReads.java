@@ -101,7 +101,6 @@ public class TestZKReplicationQueueStorageSerialReads {
     PROXIED_CONF.set(HConstants.ZOOKEEPER_QUORUM, "127.0.0.1");
     PROXIED_CONF.setInt(HConstants.ZOOKEEPER_CLIENT_PORT, PROXY.getPort());
     PROXIED_CONF.setInt("zookeeper.recovery.retry.intervalmill", 100);
-    PROXIED_CONF.setBoolean(ZKReplicationQueueStorage.SERIAL_REPLICATION_ZK_MULTI_READ_KEY, true);
     PROXIED_ZK = new ZKWatcher(PROXIED_CONF, "proxied", null);
     STORAGE = new ZKReplicationQueueStorage(PROXIED_ZK, PROXIED_CONF);
     DIRECT_ZK = new ZKWatcher(UTIL.getConfiguration(), "direct", null);
