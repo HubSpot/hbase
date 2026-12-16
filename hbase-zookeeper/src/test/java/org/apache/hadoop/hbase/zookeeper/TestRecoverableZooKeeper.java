@@ -17,10 +17,16 @@
  */
 package org.apache.hadoop.hbase.zookeeper;
 
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.Abortable;
 import org.apache.hadoop.hbase.HBaseClassTestRule;
@@ -31,8 +37,11 @@ import org.apache.hadoop.hbase.testclassification.ZKTests;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.Op;
+import org.apache.zookeeper.OpResult;
 import org.apache.zookeeper.Watcher;
 import org.apache.zookeeper.ZooDefs.Ids;
+import org.apache.zookeeper.ZooDefs.OpCode;
 import org.apache.zookeeper.ZooKeeper;
 import org.apache.zookeeper.data.Stat;
 import org.junit.AfterClass;
@@ -68,6 +77,51 @@ public class TestRecoverableZooKeeper {
   @AfterClass
   public static void tearDownAfterClass() throws Exception {
     TEST_UTIL.shutdownMiniZKCluster();
+  }
+
+  @Test
+  public void testMultiReadRejectsWriteOps() throws Exception {
+    RecoverableZooKeeper rzk =
+      connect(TEST_UTIL.getConfiguration(), "testMultiReadRejectsWriteOps");
+    List<Op> ops =
+      Collections.singletonList(Op.setData("/multiReadRejectsWrites", new byte[0], -1));
+    assertThrows(IllegalArgumentException.class, () -> rzk.multiRead(ops));
+  }
+
+  @Test
+  public void testMultiReadSplitsByMaxMultiSizeAndStripsMetadata() throws Exception {
+    try (ZkProxy proxy = new ZkProxy("localhost", TEST_UTIL.getZkCluster().getClientPort())) {
+      Configuration conf = new Configuration(TEST_UTIL.getConfiguration());
+      conf.set(HConstants.ZOOKEEPER_QUORUM, "127.0.0.1");
+      conf.setInt(HConstants.ZOOKEEPER_CLIENT_PORT, proxy.getPort());
+      conf.setInt("zookeeper.multi.max.size", 1024);
+      RecoverableZooKeeper rzk = connect(conf, "testMultiReadSplitsByMaxMultiSize");
+      rzk.create("/multiReadSplits", new byte[0], Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+      List<Op> ops = new ArrayList<>();
+      for (int i = 0; i < 20; i++) {
+        String znode = "/multiReadSplits/" + i;
+        rzk.create(znode, Bytes.toBytes(i), Ids.OPEN_ACL_UNSAFE, CreateMode.PERSISTENT);
+        ops.add(Op.getData(znode));
+      }
+      ops.add(Op.getData("/multiReadSplits/missing"));
+      proxy.resetCounts();
+
+      List<OpResult> results = rzk.multiRead(ops);
+
+      assertTrue(proxy.getCount(OpCode.multiRead) > 1);
+      assertEquals(ops.size(), results.size());
+      for (int i = 0; i < 20; i++) {
+        assertArrayEquals(Bytes.toBytes(i), ((OpResult.GetDataResult) results.get(i)).getData());
+      }
+      assertEquals(KeeperException.Code.NONODE.intValue(),
+        ((OpResult.ErrorResult) results.get(20)).getErr());
+    }
+  }
+
+  private RecoverableZooKeeper connect(Configuration conf, String name) throws IOException {
+    ZKWatcher zkw = new ZKWatcher(conf, name, abortable, true);
+    return RecoverableZooKeeper.connect(conf, ZKConfig.getZKQuorumServersString(conf), zkw, null,
+      null);
   }
 
   @Test
