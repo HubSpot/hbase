@@ -246,17 +246,20 @@ public class TestZKReplicationQueueStorage {
       }
 
       @Override
-      protected Pair<Long, Integer> getLastSequenceIdWithVersion(String encodedRegionName,
-        String peerId) throws KeeperException {
-        Pair<Long, Integer> oldPair = super.getLastSequenceIdWithVersion(encodedRegionName, peerId);
+      protected List<Pair<Long, Integer>> getLastSequenceIdsWithVersion(
+        List<String> encodedRegionNames, String peerId) throws KeeperException {
+        List<Pair<Long, Integer>> oldPairs =
+          super.getLastSequenceIdsWithVersion(encodedRegionNames, peerId);
         if (getLastSeqIdOpIndex < 100) {
           // Let the ZNode version increase.
-          String path = getSerialReplicationRegionPeerNode(encodedRegionName, peerId);
-          ZKUtil.createWithParents(zookeeper, path);
-          ZKUtil.setData(zookeeper, path, ZKUtil.positionToByteArray(100L));
+          for (String encodedRegionName : encodedRegionNames) {
+            String path = getSerialReplicationRegionPeerNode(encodedRegionName, peerId);
+            ZKUtil.createWithParents(zookeeper, path);
+            ZKUtil.setData(zookeeper, path, ZKUtil.positionToByteArray(100L));
+          }
         }
         getLastSeqIdOpIndex++;
-        return oldPair;
+        return oldPairs;
       }
     };
   }
