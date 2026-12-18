@@ -19,7 +19,10 @@ package org.apache.hadoop.hbase.quotas;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import java.io.IOException;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import org.apache.hadoop.hbase.HBaseTestingUtil;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
@@ -31,6 +34,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 @Tag(RegionServerTests.TAG)
 @Tag(MediumTests.TAG)
@@ -38,6 +44,12 @@ public class TestQuotaCache {
 
   private static final HBaseTestingUtil TEST_UTIL = new HBaseTestingUtil();
   private static final int REFRESH_TIME_MS = 1000;
+  private static final int DEFAULT_READ_NUM = 1000;
+  private static final int DEFAULT_WRITE_NUM = 2000;
+  private static final int EXPLICIT_LIMIT = 3737;
+  private static final String SCOPED_USER = "scoped_user";
+  private static final TableName SCOPED_TABLE = TableName.valueOf("my_namespace", "my_table");
+  private static final TableName OTHER_TABLE = TableName.valueOf("my_table2");
 
   @AfterEach
   public void tearDown() throws Exception {
@@ -50,7 +62,10 @@ public class TestQuotaCache {
   public void setUp() throws Exception {
     TEST_UTIL.getConfiguration().setBoolean(QuotaUtil.QUOTA_CONF_KEY, true);
     TEST_UTIL.getConfiguration().setInt(QuotaCache.REFRESH_CONF_KEY, REFRESH_TIME_MS);
-    TEST_UTIL.getConfiguration().setInt(QuotaUtil.QUOTA_DEFAULT_USER_MACHINE_READ_NUM, 1000);
+    TEST_UTIL.getConfiguration().setInt(QuotaUtil.QUOTA_DEFAULT_USER_MACHINE_READ_NUM,
+      DEFAULT_READ_NUM);
+    TEST_UTIL.getConfiguration().setInt(QuotaUtil.QUOTA_DEFAULT_USER_MACHINE_WRITE_NUM,
+      DEFAULT_WRITE_NUM);
 
     TEST_UTIL.startMiniCluster(1);
     TEST_UTIL.waitTableAvailable(QuotaTableUtil.QUOTA_TABLE_NAME);
@@ -58,8 +73,7 @@ public class TestQuotaCache {
 
   @Test
   public void testUserQuotaLookup() throws Exception {
-    QuotaCache quotaCache =
-      ThrottleQuotaTestUtil.getQuotaCaches(TEST_UTIL).stream().findAny().get();
+    QuotaCache quotaCache = getQuotaCache();
     final Admin admin = TEST_UTIL.getAdmin();
     admin.setQuota(QuotaSettingsFactory.throttleUser("my_user", ThrottleType.READ_NUMBER, 3737,
       TimeUnit.MINUTES));
@@ -86,10 +100,40 @@ public class TestQuotaCache {
     assertEquals(1000, quotaLimiter.getReadNumLimit());
   }
 
+  static Stream<Arguments> explicitUserReadNumQuotas() {
+    return Stream.of(Arguments.of(globalQuota(ThrottleType.READ_NUMBER), EXPLICIT_LIMIT),
+      Arguments.of(tableQuota(ThrottleType.READ_NUMBER), DEFAULT_READ_NUM));
+  }
+
+  @ParameterizedTest
+  @MethodSource("explicitUserReadNumQuotas")
+  public void testExplicitUserQuotaKeepsDefaultsOnOtherTypes(QuotaSettings explicitQuota,
+    long otherTableReadNum) throws Exception {
+    QuotaCache quotaCache = applyQuotaSettings(List.of(explicitQuota));
+
+    QuotaLimiter scopedLimiter = userLimiter(quotaCache, SCOPED_TABLE);
+    assertEquals(EXPLICIT_LIMIT, scopedLimiter.getReadNumLimit());
+    assertEquals(DEFAULT_WRITE_NUM, scopedLimiter.getWriteNumLimit());
+
+    QuotaLimiter otherLimiter = userLimiter(quotaCache, OTHER_TABLE);
+    assertEquals(otherTableReadNum, otherLimiter.getReadNumLimit());
+    assertEquals(DEFAULT_WRITE_NUM, otherLimiter.getWriteNumLimit());
+  }
+
+  @Test
+  public void testDefaultAppliesAfterExplicitTypeIsRemoved() throws Exception {
+    QuotaCache quotaCache = applyQuotaSettings(
+      List.of(globalQuota(ThrottleType.READ_NUMBER), globalQuota(ThrottleType.REQUEST_NUMBER)));
+    assertEquals(EXPLICIT_LIMIT, userLimiter(quotaCache, OTHER_TABLE).getReadNumLimit());
+
+    applyQuotaSettings(List.of(
+      QuotaSettingsFactory.unthrottleUserByThrottleType(SCOPED_USER, ThrottleType.READ_NUMBER)));
+    assertEquals(DEFAULT_READ_NUM, userLimiter(quotaCache, OTHER_TABLE).getReadNumLimit());
+  }
+
   @Test
   public void testTableQuotaLookup() throws Exception {
-    QuotaCache quotaCache =
-      ThrottleQuotaTestUtil.getQuotaCaches(TEST_UTIL).stream().findAny().get();
+    QuotaCache quotaCache = getQuotaCache();
     final Admin admin = TEST_UTIL.getAdmin();
     admin.setQuota(QuotaSettingsFactory.throttleTable(TableName.valueOf("my_table"),
       ThrottleType.READ_NUMBER, 3737, TimeUnit.MINUTES));
@@ -114,8 +158,7 @@ public class TestQuotaCache {
 
   @Test
   public void testNamespaceQuotaLookup() throws Exception {
-    QuotaCache quotaCache =
-      ThrottleQuotaTestUtil.getQuotaCaches(TEST_UTIL).stream().findAny().get();
+    QuotaCache quotaCache = getQuotaCache();
     final Admin admin = TEST_UTIL.getAdmin();
     admin.setQuota(QuotaSettingsFactory.throttleNamespace("my_namespace", ThrottleType.READ_NUMBER,
       3737, TimeUnit.MINUTES));
@@ -140,8 +183,7 @@ public class TestQuotaCache {
 
   @Test
   public void testRegionServerQuotaLookup() throws Exception {
-    QuotaCache quotaCache =
-      ThrottleQuotaTestUtil.getQuotaCaches(TEST_UTIL).stream().findAny().get();
+    QuotaCache quotaCache = getQuotaCache();
     final Admin admin = TEST_UTIL.getAdmin();
     admin.setQuota(QuotaSettingsFactory.throttleRegionServer("my_region_server",
       ThrottleType.READ_NUMBER, 3737, TimeUnit.MINUTES));
@@ -162,5 +204,31 @@ public class TestQuotaCache {
 
     quotaLimiter = quotaCache.getRegionServerQuotaLimiter("my_region_server2");
     assertEquals(Long.MAX_VALUE, quotaLimiter.getReadNumLimit());
+  }
+
+  private static QuotaCache getQuotaCache() {
+    return ThrottleQuotaTestUtil.getQuotaCaches(TEST_UTIL).stream().findAny().get();
+  }
+
+  private static QuotaCache applyQuotaSettings(List<QuotaSettings> quotas) throws IOException {
+    for (QuotaSettings quota : quotas) {
+      TEST_UTIL.getAdmin().setQuota(quota);
+    }
+    QuotaCache quotaCache = getQuotaCache();
+    quotaCache.forceSynchronousCacheRefresh();
+    return quotaCache;
+  }
+
+  private static QuotaLimiter userLimiter(QuotaCache quotaCache, TableName table) {
+    return quotaCache.getUserLimiter(UserGroupInformation.createRemoteUser(SCOPED_USER), table);
+  }
+
+  private static QuotaSettings globalQuota(ThrottleType type) {
+    return QuotaSettingsFactory.throttleUser(SCOPED_USER, type, EXPLICIT_LIMIT, TimeUnit.MINUTES);
+  }
+
+  private static QuotaSettings tableQuota(ThrottleType type) {
+    return QuotaSettingsFactory.throttleUser(SCOPED_USER, SCOPED_TABLE, type, EXPLICIT_LIMIT,
+      TimeUnit.MINUTES);
   }
 }

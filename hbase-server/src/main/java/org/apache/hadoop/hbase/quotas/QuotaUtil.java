@@ -79,11 +79,13 @@ public class QuotaUtil extends QuotaTableUtil {
   public static final long DEFAULT_WRITE_CAPACITY_UNIT = 1024;
 
   /*
-   * The below defaults, if configured, will be applied to otherwise unthrottled users. For example,
-   * set `hbase.quota.default.user.machine.read.size` to `1048576` in your hbase-site.xml to ensure
-   * that any given user may not query more than 1mb per second from any given machine, unless
-   * explicitly permitted by a persisted quota. All of these defaults use TimeUnit.SECONDS and
-   * QuotaScope.MACHINE.
+   * The below defaults, if configured, apply to each throttle type that a user has not set. In a
+   * user's table or namespace limiter, such a type first takes the user's value from the nearest
+   * enclosing scope that sets it (namespace, then global). Users with GLOBAL_BYPASS set get no
+   * defaults. For example, set `hbase.quota.default.user.machine.read.size` to `1048576` in your
+   * hbase-site.xml to ensure that any given user may not query more than 1mb per second from any
+   * given machine, unless explicitly permitted by a persisted read size quota. All of these
+   * defaults use TimeUnit.SECONDS and QuotaScope.MACHINE.
    */
   public static final String QUOTA_DEFAULT_USER_MACHINE_READ_NUM =
     "hbase.quota.default.user.machine.read.num";
@@ -334,6 +336,7 @@ public class QuotaUtil extends QuotaTableUtil {
     final Connection connection, Map<TableName, Double> tableMachineQuotaFactors, double factor)
     throws IOException {
     Map<String, UserQuotaState> userQuotas = new HashMap<>();
+    Throttle defaultThrottle = buildDefaultUserThrottle(conf);
     try (Table table = connection.getTable(QUOTA_TABLE_NAME)) {
       Scan scan = new Scan();
       scan.addFamily(QUOTA_FAMILY_INFO);
@@ -344,35 +347,30 @@ public class QuotaUtil extends QuotaTableUtil {
           assert isUserRowKey(key);
           String user = getUserFromRowKey(key);
 
-          final UserQuotaState quotaInfo = new UserQuotaState();
-          userQuotas.put(user, quotaInfo);
-
+          Quotas[] globalQuotas = { Quotas.getDefaultInstance() };
+          Map<String, Quotas> namespaceQuotas = new HashMap<>();
+          Map<TableName, Quotas> tableQuotas = new HashMap<>();
           try {
             parseUserResult(user, result, new UserQuotasVisitor() {
               @Override
               public void visitUserQuotas(String userName, String namespace, Quotas quotas) {
-                quotas = updateClusterQuotaToMachineQuota(quotas, factor);
-                quotaInfo.setQuotas(conf, namespace, quotas);
+                namespaceQuotas.put(namespace, quotas);
               }
 
               @Override
               public void visitUserQuotas(String userName, TableName table, Quotas quotas) {
-                quotas = updateClusterQuotaToMachineQuota(quotas,
-                  tableMachineQuotaFactors.containsKey(table)
-                    ? tableMachineQuotaFactors.get(table)
-                    : 1);
-                quotaInfo.setQuotas(conf, table, quotas);
+                tableQuotas.put(table, quotas);
               }
 
               @Override
               public void visitUserQuotas(String userName, Quotas quotas) {
-                quotas = updateClusterQuotaToMachineQuota(quotas, factor);
-                quotaInfo.setQuotas(conf, quotas);
+                globalQuotas[0] = quotas;
               }
             });
+            userQuotas.put(user, buildUserQuotaState(conf, globalQuotas[0], namespaceQuotas,
+              tableQuotas, defaultThrottle, tableMachineQuotaFactors, factor));
           } catch (IOException e) {
             LOG.error("Unable to parse user '" + user + "' quotas", e);
-            userQuotas.remove(user);
           }
         }
       }
@@ -381,7 +379,68 @@ public class QuotaUtil extends QuotaTableUtil {
     return userQuotas;
   }
 
+  /**
+   * Builds a user's limiters from the user's persisted quotas, converting cluster scope quotas to
+   * machine scope and filling defaulted throttle types from the nearest enclosing scope or the
+   * default.
+   */
+  static UserQuotaState buildUserQuotaState(Configuration conf, Quotas globalQuotas,
+    Map<String, Quotas> namespaceQuotas, Map<TableName, Quotas> tableQuotas,
+    Throttle defaultThrottle, Map<TableName, Double> tableMachineQuotaFactors, double factor) {
+    UserQuotaState quotaInfo = new UserQuotaState();
+    Quotas global = updateClusterQuotaToMachineQuota(globalQuotas, factor);
+    Throttle userDefaults =
+      global.getBypassGlobals() ? Throttle.getDefaultInstance() : defaultThrottle;
+    quotaInfo.setQuotas(conf, withDefaultThrottle(global, userDefaults));
+    Throttle globalDefaults = withEnclosingValues(userDefaults, global);
+    Map<String, Quotas> machineNamespaceQuotas = new HashMap<>();
+    namespaceQuotas.forEach((namespace, quotas) -> {
+      Quotas machineQuotas = updateClusterQuotaToMachineQuota(quotas, factor);
+      machineNamespaceQuotas.put(namespace, machineQuotas);
+      quotaInfo.setQuotas(conf, namespace, withDefaultThrottle(machineQuotas, globalDefaults));
+    });
+    tableQuotas.forEach((table, quotas) -> {
+      Quotas machineQuotas =
+        updateClusterQuotaToMachineQuota(quotas, tableMachineQuotaFactors.getOrDefault(table, 1.0));
+      Quotas namespaceQuota = machineNamespaceQuotas.getOrDefault(table.getNamespaceAsString(),
+        Quotas.getDefaultInstance());
+      quotaInfo.setQuotas(conf, table,
+        withDefaultThrottle(machineQuotas, withEnclosingValues(globalDefaults, namespaceQuota)));
+    });
+    return quotaInfo;
+  }
+
   protected static UserQuotaState buildDefaultUserQuotaState(Configuration conf) {
+    UserQuotaState state = new UserQuotaState();
+    Quotas defaultQuotas = Quotas.newBuilder().setThrottle(buildDefaultUserThrottle(conf)).build();
+    state.setQuotas(conf, defaultQuotas);
+    return state;
+  }
+
+  /**
+   * Replaces each defaulted throttle type with the enclosing scope's explicit value, if it has one.
+   * Types without a default are left out, so they are never copied between scopes.
+   */
+  private static Throttle withEnclosingValues(Throttle defaultThrottle, Quotas enclosingQuotas) {
+    Throttle.Builder throttle = defaultThrottle.toBuilder();
+    Throttle enclosing = enclosingQuotas.getThrottle();
+    defaultThrottle.getAllFields().keySet().stream().filter(enclosing::hasField)
+      .forEach(field -> throttle.setField(field, enclosing.getField(field)));
+    return throttle.build();
+  }
+
+  /** Fills each throttle type that has no explicit value with the given default. */
+  static Quotas withDefaultThrottle(Quotas quotas, Throttle defaultThrottle) {
+    if (defaultThrottle.getAllFields().isEmpty()) {
+      return quotas;
+    }
+    Throttle.Builder throttle = defaultThrottle.toBuilder();
+    // setField replaces each TimedQuota whole; mergeFrom would mix in the default's sub-fields
+    quotas.getThrottle().getAllFields().forEach(throttle::setField);
+    return quotas.toBuilder().setThrottle(throttle).build();
+  }
+
+  private static Throttle buildDefaultUserThrottle(Configuration conf) {
     QuotaProtos.Throttle.Builder throttleBuilder = QuotaProtos.Throttle.newBuilder();
 
     buildDefaultTimedQuota(conf, QUOTA_DEFAULT_USER_MACHINE_READ_NUM)
@@ -404,12 +463,7 @@ public class QuotaUtil extends QuotaTableUtil {
       .ifPresent(throttleBuilder::setAtomicWriteSize);
     buildDefaultTimedQuota(conf, QUOTA_DEFAULT_USER_MACHINE_REQUEST_HANDLER_USAGE_MS)
       .ifPresent(throttleBuilder::setReqHandlerUsageMs);
-
-    UserQuotaState state = new UserQuotaState();
-    QuotaProtos.Quotas defaultQuotas =
-      QuotaProtos.Quotas.newBuilder().setThrottle(throttleBuilder.build()).build();
-    state.setQuotas(conf, defaultQuotas);
-    return state;
+    return throttleBuilder.build();
   }
 
   private static Optional<TimedQuota> buildDefaultTimedQuota(Configuration conf, String key) {
