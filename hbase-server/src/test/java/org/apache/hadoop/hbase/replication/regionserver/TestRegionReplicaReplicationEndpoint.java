@@ -22,11 +22,18 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -42,7 +49,9 @@ import org.apache.hadoop.hbase.HBaseTestingUtility;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.HRegionLocation;
 import org.apache.hadoop.hbase.HTableDescriptor;
+import org.apache.hadoop.hbase.RegionLocations;
 import org.apache.hadoop.hbase.ReplicationPeerNotFoundException;
+import org.apache.hadoop.hbase.TableDescriptors;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.Waiter;
 import org.apache.hadoop.hbase.client.Admin;
@@ -79,6 +88,9 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.hbase.thirdparty.com.google.common.collect.Lists;
 import org.apache.hbase.thirdparty.com.google.common.util.concurrent.Uninterruptibles;
+
+import org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil;
+import org.apache.hadoop.hbase.shaded.protobuf.generated.WALProtos.FlushDescriptor.FlushAction;
 
 /**
  * Tests RegionReplicaReplicationEndpoint class by setting up region replicas and verifying async
@@ -603,6 +615,136 @@ public class TestRegionReplicaReplicationEndpoint {
 
     } finally {
       table.close();
+      connection.close();
+    }
+  }
+
+  @Test
+  public void testRegionReplicationIsCachedForSingleReplicaTable() throws Exception {
+    TableName tableName = TableName.valueOf(name.getMethodName());
+    HTableDescriptor htd = HTU.createTableDescriptor(tableName);
+    htd.setRegionReplication(1);
+    createOrEnableTableWithRetries(htd, true);
+
+    Connection connection = ConnectionFactory.createConnection(HTU.getConfiguration());
+    try {
+      RegionLocator rl = connection.getRegionLocator(tableName);
+      HRegionLocation hrl = rl.getRegionLocation(HConstants.EMPTY_BYTE_ARRAY);
+      byte[] encodedRegionName = hrl.getRegionInfo().getEncodedNameAsBytes();
+      rl.close();
+
+      RegionReplicaReplicationEndpoint.RegionReplicaOutputSink sink =
+        mock(RegionReplicaReplicationEndpoint.RegionReplicaOutputSink.class);
+      when(sink.getSkippedEditsCounter()).thenReturn(new AtomicLong());
+
+      TableDescriptors mockTableDescriptors = mock(TableDescriptors.class);
+      when(mockTableDescriptors.get(tableName)).thenReturn(htd);
+
+      Configuration conf = new Configuration(HTU.getConfiguration());
+      conf.setInt(RegionReplicaReplicationEndpoint.REGION_REPLICATION_CACHE_EXPIRY_MS_KEY,
+        Integer.MAX_VALUE);
+      ClusterConnection mockConnection = mock(ClusterConnection.class);
+      when(mockConnection.locateRegion(eq(tableName), any(byte[].class), anyBoolean(), anyBoolean(),
+        anyInt())).thenReturn(new RegionLocations(hrl));
+      when(mockConnection.getConfiguration()).thenReturn(conf);
+
+      RegionReplicaReplicationEndpoint.RegionReplicaSinkWriter sinkWriter =
+        new RegionReplicaReplicationEndpoint.RegionReplicaSinkWriter(sink, mockConnection,
+          Executors.newSingleThreadExecutor(), Integer.MAX_VALUE, mockTableDescriptors);
+
+      Cell cell = CellBuilderFactory.create(CellBuilderType.DEEP_COPY)
+        .setRow(Bytes.toBytes("testRow")).setFamily(HBaseTestingUtility.fam1)
+        .setValue(Bytes.toBytes("testValue")).setType(Type.Put).build();
+
+      for (int i = 0; i < 10; i++) {
+        Entry entry =
+          new Entry(new WALKeyImpl(encodedRegionName, tableName, i), new WALEdit().add(cell));
+        sinkWriter.append(tableName, encodedRegionName, Bytes.toBytes("testRow"),
+          Lists.newArrayList(entry));
+      }
+      verify(mockTableDescriptors, times(1)).get(tableName);
+
+      HTableDescriptor replicatedHtd = new HTableDescriptor(htd);
+      replicatedHtd.setRegionReplication(2);
+      when(mockTableDescriptors.get(tableName)).thenReturn(replicatedHtd);
+      sinkWriter.regionReplicationCache.invalidateAll();
+
+      Entry entry =
+        new Entry(new WALKeyImpl(encodedRegionName, tableName, 10), new WALEdit().add(cell));
+      sinkWriter.append(tableName, encodedRegionName, Bytes.toBytes("testRow"),
+        Lists.newArrayList(entry));
+      verify(mockTableDescriptors, times(2)).get(tableName);
+      verify(mockConnection, times(1)).locateRegion(eq(tableName), any(byte[].class), eq(false),
+        anyBoolean(), anyInt());
+    } finally {
+      connection.close();
+    }
+  }
+
+  @Test
+  public void testMetaEditRefreshesCachedRegionReplication() throws Exception {
+    TableName tableName = TableName.valueOf(name.getMethodName());
+    HTableDescriptor htd = HTU.createTableDescriptor(tableName);
+    htd.setRegionReplication(1);
+    createOrEnableTableWithRetries(htd, true);
+
+    Connection connection = ConnectionFactory.createConnection(HTU.getConfiguration());
+    try {
+      RegionLocator rl = connection.getRegionLocator(tableName);
+      HRegionLocation hrl = rl.getRegionLocation(HConstants.EMPTY_BYTE_ARRAY);
+      byte[] encodedRegionName = hrl.getRegionInfo().getEncodedNameAsBytes();
+      rl.close();
+
+      RegionReplicaReplicationEndpoint.RegionReplicaOutputSink sink =
+        mock(RegionReplicaReplicationEndpoint.RegionReplicaOutputSink.class);
+      when(sink.getSkippedEditsCounter()).thenReturn(new AtomicLong());
+
+      TableDescriptors mockTableDescriptors = mock(TableDescriptors.class);
+      when(mockTableDescriptors.get(tableName)).thenReturn(htd);
+
+      Configuration conf = new Configuration(HTU.getConfiguration());
+      conf.setInt(RegionReplicaReplicationEndpoint.REGION_REPLICATION_CACHE_EXPIRY_MS_KEY,
+        Integer.MAX_VALUE);
+      ClusterConnection mockConnection = mock(ClusterConnection.class);
+      when(mockConnection.locateRegion(eq(tableName), any(byte[].class), anyBoolean(), anyBoolean(),
+        anyInt())).thenReturn(new RegionLocations(hrl));
+      when(mockConnection.getConfiguration()).thenReturn(conf);
+
+      RegionReplicaReplicationEndpoint.RegionReplicaSinkWriter sinkWriter =
+        new RegionReplicaReplicationEndpoint.RegionReplicaSinkWriter(sink, mockConnection,
+          Executors.newSingleThreadExecutor(), Integer.MAX_VALUE, mockTableDescriptors);
+
+      Cell cell = CellBuilderFactory.create(CellBuilderType.DEEP_COPY)
+        .setRow(Bytes.toBytes("testRow")).setFamily(HBaseTestingUtility.fam1)
+        .setValue(Bytes.toBytes("testValue")).setType(Type.Put).build();
+      Entry dataEntry =
+        new Entry(new WALKeyImpl(encodedRegionName, tableName, 1), new WALEdit().add(cell));
+      sinkWriter.append(tableName, encodedRegionName, Bytes.toBytes("testRow"),
+        Lists.newArrayList(dataEntry));
+      verify(mockTableDescriptors, times(1)).get(tableName);
+
+      HTableDescriptor replicatedHtd = new HTableDescriptor(htd);
+      replicatedHtd.setRegionReplication(2);
+      when(mockTableDescriptors.get(tableName)).thenReturn(replicatedHtd);
+
+      WALEdit flushEdit =
+        WALEdit.createFlushWALEdit(hrl.getRegion(), ProtobufUtil.toFlushDescriptor(
+          FlushAction.COMMIT_FLUSH, hrl.getRegion(), 2, new TreeMap<>(Bytes.BYTES_COMPARATOR)));
+      Entry flushEntry = new Entry(new WALKeyImpl(encodedRegionName, tableName, 2), flushEdit);
+      sinkWriter.append(tableName, encodedRegionName, Bytes.toBytes("testRow"),
+        Lists.newArrayList(flushEntry));
+      verify(mockTableDescriptors, times(2)).get(tableName);
+      verify(mockConnection, times(1)).locateRegion(eq(tableName), any(byte[].class), eq(false),
+        anyBoolean(), anyInt());
+
+      Entry nextDataEntry =
+        new Entry(new WALKeyImpl(encodedRegionName, tableName, 3), new WALEdit().add(cell));
+      sinkWriter.append(tableName, encodedRegionName, Bytes.toBytes("testRow"),
+        Lists.newArrayList(nextDataEntry));
+      verify(mockTableDescriptors, times(2)).get(tableName);
+      verify(mockConnection, times(2)).locateRegion(eq(tableName), any(byte[].class), eq(false),
+        anyBoolean(), anyInt());
+    } finally {
       connection.close();
     }
   }
